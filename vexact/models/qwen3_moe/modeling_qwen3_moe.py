@@ -64,6 +64,22 @@ class Qwen3MoeExperts(nn.Module):
             requires_grad=True,
         )
 
+    def _forward_naive(
+        self,
+        hidden_states: torch.Tensor,
+        routing_weights: torch.Tensor,
+        selected_experts: torch.Tensor,
+    ) -> torch.Tensor:
+        final_hidden_states = torch.zeros_like(hidden_states)
+        for expert_idx in range(self.num_experts):
+            token_idx, topk_idx = torch.where(selected_experts == expert_idx)
+            if token_idx.numel() == 0:
+                continue
+            expert_out = self.forward(hidden_states[token_idx], expert_idx=expert_idx)
+            expert_out = expert_out * routing_weights[token_idx, topk_idx, None]
+            final_hidden_states.index_add_(0, token_idx, expert_out.to(hidden_states.dtype))
+        return final_hidden_states
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -81,7 +97,13 @@ class Qwen3MoeExperts(nn.Module):
             "routing_weights and selected_experts must be provided when expert_idx is None"
         )
 
-        from vexact.batch_invariant_ops.fused_moe import fused_moe_forward
+        try:
+            from vexact.batch_invariant_ops.fused_moe import fused_moe_forward
+        except ModuleNotFoundError as exc:
+            if not exc.name.startswith("cutlass"):
+                raise
+            logger.warning("cutlass.cute is unavailable; falling back to eager Qwen3-MoE experts.")
+            return self._forward_naive(hidden_states, routing_weights, selected_experts)
 
         return fused_moe_forward(
             num_experts=self.num_experts,
